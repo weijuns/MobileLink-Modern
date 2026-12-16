@@ -49,6 +49,7 @@ class SsdpClient(context: Context) {
         wifiNetwork: Network?,
         localIpv4: String?,
         gatewayIpv4: String?,
+        userAgent: String? = null,
         timeoutMs: Long = 20_000L,
         onFound: suspend (SsdpDiscoveryResult) -> Boolean
     ) = withContext(Dispatchers.IO) {
@@ -128,8 +129,8 @@ class SsdpClient(context: Context) {
                 null
             }
 
-            val mSearchAll = buildMSearch("ssdp:all")
-            val mSearchRoot = buildMSearch("upnp:rootdevice")
+            val mSearchAll = buildMSearch("ssdp:all", userAgent)
+            val mSearchRoot = buildMSearch("upnp:rootdevice", userAgent)
 
             // Sender coroutine: bursts multicast + unicast gateway M-SEARCH every 1.2s
             val senderJob = launch {
@@ -301,13 +302,17 @@ class SsdpClient(context: Context) {
         }
     }
 
-    private fun buildMSearch(st: String): ByteArray {
+    private fun buildMSearch(st: String, userAgent: String? = null): ByteArray {
         return buildString {
             append("M-SEARCH * HTTP/1.1\r\n")
             append("HOST: $SSDP_ADDRESS:$SSDP_PORT\r\n")
             append("MAN: \"ssdp:discover\"\r\n")
             append("MX: 3\r\n")
             append("ST: $st\r\n")
+            if (!userAgent.isNullOrBlank()) {
+                append("User-Agent: $userAgent\r\n")
+                append("Access-Method: manual\r\n")
+            }
             append("\r\n")
         }.toByteArray(Charsets.US_ASCII)
     }

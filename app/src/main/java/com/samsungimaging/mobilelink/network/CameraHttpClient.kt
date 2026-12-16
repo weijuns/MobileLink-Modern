@@ -30,6 +30,33 @@ class CameraHttpClient(
         System.setProperty("http.maxConnections", "8")
     }
 
+    /**
+     * Fetches UPnP device description XML with explicit pairing headers (`User-Agent` + `Access-Method: manual`),
+     * returning Pair(httpStatusCode, bodyText) so callers can detect 401/503 and retry newer Smart Camera prefixes.
+     */
+    fun getPairingXml(
+        urlStr: String,
+        pairingUserAgent: String,
+        readTimeoutMs: Int = 35_000
+    ): Pair<Int, String> {
+        val conn = openConnection(urlStr, timeoutMs = readTimeoutMs)
+        conn.connectTimeout = 5_000
+        conn.readTimeout = readTimeoutMs
+        return try {
+            conn.requestMethod = "GET"
+            conn.setRequestProperty("User-Agent", pairingUserAgent)
+            conn.setRequestProperty("Access-Method", "manual")
+            conn.setRequestProperty("Connection", "close")
+            conn.setRequestProperty("Accept-Encoding", "identity")
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.use { readAllBytesFast(it, conn.contentLength).toString(Charsets.UTF_8) } ?: ""
+            code to body
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     fun getString(urlStr: String, timeoutMs: Int = 10_000): String {
         val bytes = getBytes(urlStr, timeoutMs = timeoutMs, forceRawHttp10 = false)
         return bytes.toString(Charsets.UTF_8)
@@ -78,7 +105,9 @@ class CameraHttpClient(
         conn.setFixedLengthStreamingMode(bodyBytes.size)
         conn.setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
         conn.setRequestProperty("SOAPACTION", "\"$soapAction\"")
-        conn.setRequestProperty("User-Agent", userAgentProvider())
+        // Do NOT repeat SEC_DSC_* / SEC_RVF_* pairing UA on SOAP actions: newer NX1000 firmware
+        // may re-trigger the "Allow connection?" prompt on repeated pairing headers!
+        conn.setRequestProperty("User-Agent", "SamsungWifiClient/2.1")
         conn.setRequestProperty("Connection", "keep-alive")
         conn.setRequestProperty("Accept-Encoding", "identity")
         conn.outputStream.use { it.write(bodyBytes) }

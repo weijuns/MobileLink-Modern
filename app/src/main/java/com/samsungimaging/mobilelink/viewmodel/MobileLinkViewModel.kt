@@ -17,6 +17,7 @@ import com.samsungimaging.mobilelink.model.formatSpeed
 import com.samsungimaging.mobilelink.network.AppLogger
 import com.samsungimaging.mobilelink.network.CameraHttpClient
 import com.samsungimaging.mobilelink.network.DemoCameraData
+import com.samsungimaging.mobilelink.network.SmartCameraModeClient
 import com.samsungimaging.mobilelink.network.SsdpClient
 import com.samsungimaging.mobilelink.network.UpnpMediaClient
 import com.samsungimaging.mobilelink.network.WifiNetworkManager
@@ -107,6 +108,12 @@ class MobileLinkViewModel(application: Application) : AndroidViewModel(applicati
         userAgentProvider = { _uiState.value.settings.fullUserAgent }
     )
     private val upnpClient = UpnpMediaClient(httpClient)
+    private val modeClient = SmartCameraModeClient(
+        networkProvider = { wifiManager.activeWifiNetwork }
+    )
+    private val stableClientMac: String = settingsStore.getOrCreateClientMac()
+    @Volatile
+    private var lastModeControlCameraIp: String? = null
 
     private var connectionJob: Job? = null
     private var byeByeJob: Job? = null
@@ -209,75 +216,197 @@ class MobileLinkViewModel(application: Application) : AndroidViewModel(applicati
             val currentWifi = wifiManager.status.value
             val activeNet = wifiManager.activeWifiNetwork
             val gatewayIp = currentWifi.gatewayIp
-            try {
-                coroutineScope {
-                    val ssdpJob = launch {
-                        ssdpClient.discoverCameras(
-                            wifiNetwork = activeNet,
-                            localIpv4 = currentWifi.ipAddress,
-                            gatewayIpv4 = gatewayIp,
-                            timeoutMs = 18_000L
-                        ) { ssdp ->
-                            val candidate = upnpClient.inspectDevice(
-                                locationUrl = ssdp.location,
-                                currentSsid = currentWifi.ssid
-                            )
-                            if (candidate != null) {
-                                foundDevice = candidate
-                                true
-                            } else {
-                                false
-                            }
+            val localIp = currentWifi.ipAddress
+            val macNoColons = stableClientMac.replace(":", "").uppercase()
+
+            // Step 1: Samsung SMART CAMERA App (2013+ / NX1000 updated firmware) port 7788 handshake
+            var modeDefaultUrl: String? = null
+            var preferNewMlPrefix = false
+            val callbackUrlSignal = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+            if (!gatewayIp.isNullOrBlank() && !localIp.isNullOrBlank()) {
+                _uiState.update {
+                    it.copy(
+                        statusDetail = "正在握手相机（若相机屏幕弹出连接确认，请点击「允许」）..."
+                    )
+                }
+                val cbPort = modeClient.startCallbackServer(localIp, gatewayIp) { mode, url ->
+                    if (!url.isNullOrBlank()) {
+                        callbackUrlSignal.set(url)
+                    }
+                    if (mode == "byebye") {
+                        viewModelScope.launch {
+                            disconnectCamera("相机端已断开连接 (Mode Server byebye)")
                         }
                     }
+                }
 
-                    // Parallel direct-gateway fallback after 2.5s in case camera/OEM blocks UDP multicast
-                    val directProbeJob = if (!gatewayIp.isNullOrBlank()) {
-                        launch(Dispatchers.IO) {
-                            delay(2500L)
-                            if (foundDevice != null) return@launch
-                            val candidateUrls = listOf(
-                                "http://$gatewayIp:7676/smp_2_",
-                                "http://$gatewayIp:7676/smp_3_",
-                                "http://$gatewayIp:7676/smp_4_",
-                                "http://$gatewayIp:7676/smp_5_",
-                                "http://$gatewayIp:7676/smp_6_",
-                                "http://$gatewayIp:7676/smp_7_",
-                                "http://$gatewayIp:7676/smp_8_",
-                                "http://$gatewayIp:7676/smp_10_",
-                                "http://$gatewayIp:7676/smp_1_",
-                                "http://$gatewayIp:52235/dmr/SamsungMRDesc.xml",
-                                "http://$gatewayIp:80/description.xml",
-                                "http://$gatewayIp:49152/description.xml"
+                val modeReply = modeClient.sendModeControl(
+                    cameraIp = gatewayIp,
+                    localIpv4 = localIp,
+                    clientMacWithColons = stableClientMac,
+                    nts = "alive",
+                    callbackPort = cbPort
+                )
+
+                if (modeReply != null) {
+                    if (modeReply.statusCode == 401) {
+                        modeClient.stopCallbackServer()
+                        wifiManager.releaseHighPerformanceLocks()
+                        _uiState.update {
+                            it.copy(
+                                phase = ConnectionPhase.ERROR,
+                                statusDetail = "相机拒绝了连接 (HTTP 401)：请在相机屏幕弹出提示时点击「允许」，或重启相机 Wi-Fi 后重试。"
                             )
-                            AppLogger.i("UPnP", "SSDP 尚未返回，并行探测相机网关常用描述地址 ($gatewayIp)...")
-                            for (url in candidateUrls) {
-                                if (!isActive || foundDevice != null) break
-                                val candidate = try {
-                                    upnpClient.inspectDevice(
-                                        locationUrl = url,
-                                        currentSsid = currentWifi.ssid
-                                    )
-                                } catch (e: Exception) {
-                                    AppLogger.w("UPnP", "探测 $url 异常: ${e.message}")
-                                    null
-                                }
+                        }
+                        return@launch
+                    }
+                    if (modeReply.statusCode == 503) {
+                        modeClient.stopCallbackServer()
+                        wifiManager.releaseHighPerformanceLocks()
+                        _uiState.update {
+                            it.copy(
+                                phase = ConnectionPhase.ERROR,
+                                statusDetail = "相机正忙或已连接其他手机 (HTTP 503)，请重启相机 Wi-Fi 后重试。"
+                            )
+                        }
+                        return@launch
+                    }
+                    if (modeReply.isSecModeServer) {
+                        lastModeControlCameraIp = gatewayIp
+                        modeDefaultUrl = modeReply.defaultUrl ?: callbackUrlSignal.get()
+                        preferNewMlPrefix = !modeReply.mVersion.isNullOrBlank() ||
+                            currentWifi.ssid?.contains("AP_SSC_", ignoreCase = true) == true
+                        AppLogger.i(
+                            "Core",
+                            "识别为新版 Samsung SMART CAMERA App 固件 (Mode=${modeReply.operationMode}, MVERSION=${modeReply.mVersion ?: "-"})"
+                        )
+                        // Give the camera's MobileLink UPnP daemon a brief moment to spin up after /mode/control
+                        if (modeDefaultUrl == null) {
+                            delay(600L)
+                            modeDefaultUrl = callbackUrlSignal.get()
+                        }
+                    } else {
+                        modeClient.stopCallbackServer()
+                    }
+                } else {
+                    modeClient.stopCallbackServer()
+                }
+            }
+
+            // Build prioritized pairing User-Agent list supporting BOTH classic MobileLink and SMART CAMERA App
+            val pairingUserAgents = if (preferNewMlPrefix) {
+                listOf(
+                    "SEC_RVF_ML_$macNoColons",
+                    _uiState.value.settings.fullUserAgent,
+                    "SEC_ML_$macNoColons",
+                    "SEC_DSC_$macNoColons"
+                ).distinct()
+            } else {
+                listOf(
+                    _uiState.value.settings.fullUserAgent,
+                    "SEC_RVF_ML_$macNoColons",
+                    "SEC_ML_$macNoColons",
+                    "SEC_DSC_$macNoColons"
+                ).distinct()
+            }
+
+            // Step 2: If /mode/control already gave us the exact Default-Url, connect directly!
+            val advertisedUrl = modeDefaultUrl ?: callbackUrlSignal.get()
+            if (!advertisedUrl.isNullOrBlank()) {
+                _uiState.update {
+                    it.copy(statusDetail = "正在读取相机服务信息 ($advertisedUrl)...")
+                }
+                foundDevice = upnpClient.inspectDevice(
+                    locationUrl = advertisedUrl,
+                    currentSsid = currentWifi.ssid,
+                    pairingUserAgents = pairingUserAgents
+                )
+            }
+
+            // Step 3: Parallel SSDP + Direct Gateway UPnP probe (covers both old & new firmware)
+            if (foundDevice == null) {
+                _uiState.update {
+                    it.copy(statusDetail = "正在局域网搜索三星相机 (SSDP + 网关探测)...")
+                }
+                try {
+                    coroutineScope {
+                        val ssdpJob = launch {
+                            ssdpClient.discoverCameras(
+                                wifiNetwork = activeNet,
+                                localIpv4 = currentWifi.ipAddress,
+                                gatewayIpv4 = gatewayIp,
+                                userAgent = pairingUserAgents.firstOrNull(),
+                                timeoutMs = 18_000L
+                            ) { ssdp ->
+                                val candidate = upnpClient.inspectDevice(
+                                    locationUrl = ssdp.location,
+                                    currentSsid = currentWifi.ssid,
+                                    pairingUserAgents = pairingUserAgents
+                                )
                                 if (candidate != null) {
-                                    AppLogger.i("UPnP", "直连网关探测成功: $url")
                                     foundDevice = candidate
-                                    ssdpJob.cancel()
-                                    break
+                                    true
+                                } else {
+                                    false
                                 }
                             }
                         }
-                    } else null
 
-                    ssdpJob.join()
-                    directProbeJob?.cancel()
-                }
-            } catch (e: Exception) {
-                if (foundDevice == null) {
-                    AppLogger.e("SSDP", "搜索过程异常", e)
+                        // Parallel direct-gateway probe (runs after 1.5s; includes /smp_6_ used by Smart Camera App!)
+                        val directProbeJob = if (!gatewayIp.isNullOrBlank()) {
+                            launch(Dispatchers.IO) {
+                                delay(1500L)
+                                if (foundDevice != null) return@launch
+
+                                // Check if callback server received a Default-Url in the meantime
+                                val cbUrl = callbackUrlSignal.get()
+                                val candidateUrls = buildList {
+                                    if (!cbUrl.isNullOrBlank()) add(cbUrl)
+                                    add("http://$gatewayIp:7676/smp_6_")
+                                    add("http://$gatewayIp:7676/smp_2_")
+                                    add("http://$gatewayIp:7676/smp_3_")
+                                    add("http://$gatewayIp:7676/smp_4_")
+                                    add("http://$gatewayIp:7676/smp_5_")
+                                    add("http://$gatewayIp:7676/smp_7_")
+                                    add("http://$gatewayIp:7676/smp_8_")
+                                    add("http://$gatewayIp:7676/smp_10_")
+                                    add("http://$gatewayIp:7676/smp_1_")
+                                    add("http://$gatewayIp:7676/DeviceDescription.xml")
+                                    add("http://$gatewayIp:52235/dmr/SamsungMRDesc.xml")
+                                    add("http://$gatewayIp:80/description.xml")
+                                    add("http://$gatewayIp:49152/description.xml")
+                                }.distinct()
+                                AppLogger.i("UPnP", "并行探测相机网关描述地址 ($gatewayIp)...")
+                                for (url in candidateUrls) {
+                                    if (!isActive || foundDevice != null) break
+                                    val candidate = try {
+                                        upnpClient.inspectDevice(
+                                            locationUrl = url,
+                                            currentSsid = currentWifi.ssid,
+                                            pairingUserAgents = pairingUserAgents
+                                        )
+                                    } catch (e: Exception) {
+                                        AppLogger.w("UPnP", "探测 $url 异常: ${e.message}")
+                                        null
+                                    }
+                                    if (candidate != null) {
+                                        AppLogger.i("UPnP", "直连网关探测成功: $url")
+                                        foundDevice = candidate
+                                        ssdpJob.cancel()
+                                        break
+                                    }
+                                }
+                            }
+                        } else null
+
+                        ssdpJob.join()
+                        directProbeJob?.cancel()
+                    }
+                } catch (e: Exception) {
+                    if (foundDevice == null) {
+                        AppLogger.e("SSDP", "搜索过程异常", e)
+                    }
                 }
             }
 
@@ -452,6 +581,22 @@ class MobileLinkViewModel(application: Application) : AndroidViewModel(applicati
         connectionJob?.cancel()
         byeByeJob?.cancel()
         cancelDownload()
+        val modeIp = lastModeControlCameraIp
+        val localIp = wifiManager.status.value.ipAddress
+        lastModeControlCameraIp = null
+        if (!modeIp.isNullOrBlank() && !localIp.isNullOrBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                modeClient.sendModeControl(
+                    cameraIp = modeIp,
+                    localIpv4 = localIp,
+                    clientMacWithColons = stableClientMac,
+                    nts = "byebye"
+                )
+                modeClient.stopCallbackServer()
+            }
+        } else {
+            modeClient.stopCallbackServer()
+        }
         wifiManager.releaseHighPerformanceLocks()
         wifiManager.unbindProcessFromWifi()
         wifiManager.releaseSpecifierNetwork()
@@ -936,6 +1081,7 @@ class MobileLinkViewModel(application: Application) : AndroidViewModel(applicati
         connectionJob?.cancel()
         byeByeJob?.cancel()
         downloadJob?.cancel()
+        modeClient.stopCallbackServer()
         wifiManager.stopMonitoring()
     }
 }

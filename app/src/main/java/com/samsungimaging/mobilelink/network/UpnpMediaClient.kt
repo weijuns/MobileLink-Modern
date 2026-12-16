@@ -17,27 +17,59 @@ import java.net.URL
 class UpnpMediaClient(private val httpClient: CameraHttpClient) {
 
     /**
-     * Fetches the UPnP device description XML at [locationUrl] using Samsung's
-     * `SEC_DSC_*` User-Agent header and extracts the MediaServer + ContentDirectory service.
+     * Fetches the UPnP device description XML at [locationUrl] using Samsung pairing headers
+     * (`User-Agent` + `Access-Method: manual`), automatically retrying newer SMART CAMERA App
+     * prefixes (`SEC_RVF_ML_`, `SEC_ML_`) on HTTP 401.
      */
-    suspend fun inspectDevice(locationUrl: String, currentSsid: String?): CameraDevice? =
+    suspend fun inspectDevice(
+        locationUrl: String,
+        currentSsid: String?,
+        pairingUserAgents: List<String> = emptyList()
+    ): CameraDevice? =
         withContext(Dispatchers.IO) {
-            val xml = try {
-                httpClient.getString(locationUrl, timeoutMs = 6_000)
-            } catch (e: Exception) {
-                AppLogger.w("UPnP", "拉取设备描述失败 $locationUrl: ${e.message}")
-                return@withContext null
+            val uaList = if (pairingUserAgents.isNotEmpty()) pairingUserAgents else listOf("")
+            var xml: String? = null
+
+            for ((idx, ua) in uaList.withIndex()) {
+                try {
+                    val (code, body) = if (ua.isNotBlank()) {
+                        httpClient.getPairingXml(locationUrl, pairingUserAgent = ua, readTimeoutMs = 35_000)
+                    } else {
+                        200 to httpClient.getString(locationUrl, timeoutMs = 8_000)
+                    }
+                    if (code in 200..299 && body.isNotBlank()) {
+                        xml = body
+                        break
+                    }
+                    if (code == 401) {
+                        AppLogger.w("UPnP", "描述接口返回 401 ($locationUrl, UA=$ua)，尝试切换新版握手标识...")
+                        continue
+                    }
+                    if (code == 503) {
+                        AppLogger.w("UPnP", "相机返回 503 ($locationUrl)：可能已连接其他设备或正在初始化")
+                        return@withContext null
+                    }
+                    if (idx == 0) {
+                        AppLogger.w("UPnP", "拉取设备描述返回 HTTP $code ($locationUrl)")
+                    }
+                    return@withContext null
+                } catch (e: Exception) {
+                    AppLogger.w("UPnP", "拉取设备描述失败 $locationUrl: ${e.message}")
+                    return@withContext null
+                }
             }
 
-            if (!xml.contains("<device", ignoreCase = true) && !xml.contains("root", ignoreCase = true)) {
-                AppLogger.w("UPnP", "跳过非 UPnP 描述响应 $locationUrl (预览=${xml.take(120).replace('\n', ' ')})")
+            val rawXml = xml ?: return@withContext null
+
+            if (!rawXml.contains("<device", ignoreCase = true) && !rawXml.contains("root", ignoreCase = true)) {
+                AppLogger.w("UPnP", "跳过非 UPnP 描述响应 $locationUrl (预览=${rawXml.take(120).replace('\n', ' ')})")
                 return@withContext null
             }
 
             val parsed = try {
-                parseDeviceDescription(locationUrl, sanitizeLooseXml(xml), currentSsid)
+                parseDeviceDescription(locationUrl, sanitizeLooseXml(rawXml), currentSsid)
             } catch (e: Exception) {
-                AppLogger.w("UPnP", "解析设备描述失败 $locationUrl: ${e.message} (预览=${xml.take(180).replace('\n', ' ')})")
+                AppLogger.w("UPnP", "解析设备描述失败 $locationUrl: ${e.message} (预览=${rawXml.take(180).replace('\n', ' ')})")
                 null
             }
             if (parsed != null) {
@@ -50,8 +82,9 @@ class UpnpMediaClient(private val httpClient: CameraHttpClient) {
         }
 
     /**
-     * Browses root container ("0") -> child containers -> media items in pages of 20,
-     * up to [maxItems], matching BrowseManager.java + Item.java from MobileLink.
+     * Recursively browses UPnP ContentDirectory starting from ObjectID "0" (falling back to
+     * "8" and "5" used by newer SMART CAMERA App / NX3000 firmware if root returns empty),
+     * traversing nested folders up to depth 4 in pages of 50.
      */
     suspend fun browseAllMedia(
         device: CameraDevice,
@@ -59,37 +92,88 @@ class UpnpMediaClient(private val httpClient: CameraHttpClient) {
         onProgress: (loadedCount: Int) -> Unit = {}
     ): List<MediaItem> = withContext(Dispatchers.IO) {
         val resultItems = mutableListOf<MediaItem>()
-        val rootResult = browseContainerPage(device, objectId = "0", startIndex = 0, requestedCount = 100)
-        val containers = rootResult.containers
-        resultItems.addAll(rootResult.items)
-        onProgress(resultItems.size)
+        val rootCandidates = listOf("0", "8", "5")
 
-        AppLogger.i("UPnP", "根目录返回 ${containers.size} 个子文件夹, ${rootResult.items.size} 个直接文件")
-
-        for (containerId in containers) {
-            if (resultItems.size >= maxItems) break
-            var startIndex = 0
-            while (resultItems.size < maxItems) {
-                val remain = maxItems - resultItems.size
-                val requestCount = minOf(50, remain)
-                val page = browseContainerPage(
+        for (rootId in rootCandidates) {
+            if (resultItems.isNotEmpty()) break
+            val visited = HashSet<String>()
+            try {
+                browseRecursive(
                     device = device,
-                    objectId = containerId,
-                    startIndex = startIndex,
-                    requestedCount = requestCount
+                    objectId = rootId,
+                    depth = 0,
+                    maxDepth = 4,
+                    maxItems = maxItems,
+                    visited = visited,
+                    out = resultItems,
+                    onProgress = onProgress
                 )
-                if (page.items.isEmpty()) break
-                resultItems.addAll(page.items)
-                onProgress(resultItems.size)
-                val returned = page.numberReturned.coerceAtLeast(page.items.size)
-                startIndex += returned
-                if (returned == 0 || (page.totalMatches > 0 && startIndex >= page.totalMatches)) break
-                if (page.totalMatches <= 0 && returned < minOf(20, requestCount)) break
+                if (resultItems.isNotEmpty()) {
+                    AppLogger.i("UPnP", "从 ObjectID=$rootId 成功读取 ${resultItems.size} 个媒体文件")
+                }
+            } catch (e: Exception) {
+                AppLogger.w("UPnP", "浏览 ObjectID=$rootId 失败: ${e.message}")
+                if (rootId == rootCandidates.last() && resultItems.isEmpty()) throw e
             }
         }
 
         AppLogger.i("UPnP", "目录浏览完成，共获取 ${resultItems.size} 个媒体文件")
         resultItems
+    }
+
+    private fun browseRecursive(
+        device: CameraDevice,
+        objectId: String,
+        depth: Int,
+        maxDepth: Int,
+        maxItems: Int,
+        visited: MutableSet<String>,
+        out: MutableList<MediaItem>,
+        onProgress: (Int) -> Unit
+    ) {
+        if (depth > maxDepth || out.size >= maxItems || !visited.add(objectId)) return
+
+        val subContainers = mutableListOf<String>()
+        var startIndex = 0
+        while (out.size < maxItems) {
+            val remain = maxItems - out.size
+            val requestCount = if (depth == 0) minOf(100, remain) else minOf(50, remain)
+            val page = browseContainerPage(
+                device = device,
+                objectId = objectId,
+                startIndex = startIndex,
+                requestedCount = requestCount
+            )
+            subContainers.addAll(page.containers)
+            if (page.items.isNotEmpty()) {
+                out.addAll(page.items)
+                onProgress(out.size)
+            }
+            val pageEntryCount = page.items.size + page.containers.size
+            val returned = page.numberReturned.coerceAtLeast(pageEntryCount)
+            if (returned == 0) break
+            startIndex += returned
+            if (page.totalMatches > 0 && startIndex >= page.totalMatches) break
+            if (page.totalMatches <= 0 && returned < minOf(20, requestCount)) break
+        }
+
+        if (depth == 0) {
+            AppLogger.i("UPnP", "ObjectID=$objectId 返回 ${subContainers.size} 个子目录, ${out.size} 个直接文件")
+        }
+
+        for (childId in subContainers) {
+            if (out.size >= maxItems) break
+            browseRecursive(
+                device = device,
+                objectId = childId,
+                depth = depth + 1,
+                maxDepth = maxDepth,
+                maxItems = maxItems,
+                visited = visited,
+                out = out,
+                onProgress = onProgress
+            )
+        }
     }
 
     private data class BrowsePage(

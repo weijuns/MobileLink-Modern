@@ -316,7 +316,7 @@ fun DashboardScreen(
 
     if (showHotspotSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        var ssidText by remember { mutableStateOf("NX") }
+        var ssidText by remember { mutableStateOf("AP_SSC_") }
         var passwordText by remember { mutableStateOf("") }
         var usePrefix by remember { mutableStateOf(true) }
 
@@ -337,7 +337,7 @@ fun DashboardScreen(
                     style = MaterialTheme.typography.titleLarge
                 )
                 Text(
-                    text = "选择相机型号前缀或输入完整热点名称，系统会弹出原生的 Wi-Fi 直连确认框，无需定位权限也不会闪退。",
+                    text = "新版固件（Samsung SMART CAMERA App）热点通常以 AP_SSC_ 开头，老固件以 NX / WB 等型号开头。选择前缀即可唤起系统直连弹窗。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -346,7 +346,7 @@ fun DashboardScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    val quickPrefixes = listOf("WB", "NX", "DV", "EX2", "ST200", "MV900", "QF30", "AP_SSC_")
+                    val quickPrefixes = listOf("AP_SSC_", "NX", "WB", "DV", "EX2", "ST200", "MV900", "QF30")
                     quickPrefixes.forEach { prefix ->
                         FilterChip(
                             selected = ssidText == prefix && usePrefix,

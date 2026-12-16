@@ -39,7 +39,10 @@
 - **系统原生热点直连**：支持 Android 10+ `WifiNetworkSpecifier` 面板按前缀（`NX` / `WB` / `DV` / `EX2` / `ST200` / `MV900` / `QF30` / `AP_SSC_`）一键直连相机热点，也兼容手动在系统 Wi-Fi 连接。
 - **自动绑定 Wi-Fi 路由**：通过 `ConnectivityManager.bindProcessToNetwork()` 与 `Network.bindSocket()` 强制把相机局域网流量锁定在 `wlan0`，彻底绕开 5G 抢网与 VPN（如 FlClash `tun0`）拦截。
 - **三重设备发现机制**：同时执行 `MulticastSocket`（`IP_MULTICAST_IF = wlan0` + `MulticastLock`）组播 M-SEARCH、相机网关单播 M-SEARCH 与常用描述地址探测；内置宽松 XML 清洗，自动转义三星老固件 XML 中的未转义 `&` 字符。
-- **完整保留三星握手协议**：支持自定义 `User-Agent: SEC_DSC_<标识>`、ContentDirectory 分页读取、QF30/EX2 HTTP/1.0 裸 Socket 兼容回退及 `ssdp:byebye` 离线感知。
+- **完整双代协议兼容（旧版 MobileLink + 新版 Samsung SMART CAMERA App）**：
+  - 兼容新版固件（如升级固件后的 NX1000 / NX300 / NX3000 / WB350F 等，`AP_SSC_*` 热点）的 **端口 `7788 /mode/control`（SEC Mode Server）握手**、事件回调端口 `7789 /eventCallback`、`Access-Method: manual` 与多代 `User-Agent`（`SEC_DSC_*` / `SEC_RVF_ML_*` / `SEC_ML_*`）自动协商；
+  - 支持 `/smp_6_`、`/smp_2_` 等描述路径，支持多层级嵌套目录递归浏览与 `ObjectID 0 / 8 / 5` 自动回退；
+  - 同时完全向下兼容 2012 年旧固件、QF30/EX2 HTTP/1.0 裸 Socket 与 `ssdp:byebye` 离线感知。
 
 ### 3. 传输调优与丝滑相册体验
 - **小窗裸 Socket 引擎**：针对 2012 年嵌入式 RTOS 协议栈在 `connect()` 前设置 `SO_RCVBUF = 32KB` + `TCP_NODELAY`，配合 `WIFI_MODE_FULL_LOW_LATENCY` 低延迟性能锁、CPU 传输唤醒锁以及传输期暂停缩略图抢占，实测稳定跑满老相机物理上限并支持 `Range` 断点续传。

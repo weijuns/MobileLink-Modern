@@ -14,6 +14,21 @@ class SettingsStore(context: Context) {
         Context.MODE_PRIVATE
     )
 
+    fun getOrCreateClientMac(): String {
+        val saved = prefs.getString("stable_client_mac", null)
+        if (!saved.isNullOrBlank()) return saved
+        // Generate a stable locally-administered MAC (02:xx:xx:xx:xx:xx) once per installation
+        // so Samsung SMART CAMERA firmware remembers our paired phone across sessions!
+        val rand = java.security.SecureRandom()
+        val bytes = ByteArray(6).apply {
+            rand.nextBytes(this)
+            this[0] = ((this[0].toInt() and 0xFE) or 0x02).toByte()
+        }
+        val mac = bytes.joinToString(":") { "%02x".format(it) }
+        prefs.edit().putString("stable_client_mac", mac).apply()
+        return mac
+    }
+
     fun loadDownloadedKeys(): Set<String> {
         return prefs.getStringSet("downloaded_media_keys", emptySet())?.toSet() ?: emptySet()
     }
