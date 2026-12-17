@@ -24,7 +24,8 @@ class UpnpMediaClient(private val httpClient: CameraHttpClient) {
     suspend fun inspectDevice(
         locationUrl: String,
         currentSsid: String?,
-        pairingUserAgents: List<String> = emptyList()
+        pairingUserAgents: List<String> = emptyList(),
+        readTimeoutMs: Int = 35_000
     ): CameraDevice? =
         withContext(Dispatchers.IO) {
             val uaList = if (pairingUserAgents.isNotEmpty()) pairingUserAgents else listOf("")
@@ -33,9 +34,9 @@ class UpnpMediaClient(private val httpClient: CameraHttpClient) {
             for ((idx, ua) in uaList.withIndex()) {
                 try {
                     val (code, body) = if (ua.isNotBlank()) {
-                        httpClient.getPairingXml(locationUrl, pairingUserAgent = ua, readTimeoutMs = 35_000)
+                        httpClient.getPairingXml(locationUrl, pairingUserAgent = ua, readTimeoutMs = readTimeoutMs)
                     } else {
-                        200 to httpClient.getString(locationUrl, timeoutMs = 8_000)
+                        200 to httpClient.getString(locationUrl, timeoutMs = minOf(8_000, readTimeoutMs))
                     }
                     if (code in 200..299 && body.isNotBlank()) {
                         xml = body
@@ -89,7 +90,8 @@ class UpnpMediaClient(private val httpClient: CameraHttpClient) {
     suspend fun browseAllMedia(
         device: CameraDevice,
         maxItems: Int = 2000,
-        onProgress: (loadedCount: Int) -> Unit = {}
+        onProgress: (loadedCount: Int) -> Unit = {},
+        onBatchAvailable: (List<MediaItem>) -> Unit = {}
     ): List<MediaItem> = withContext(Dispatchers.IO) {
         val resultItems = mutableListOf<MediaItem>()
         val rootCandidates = listOf("0", "8", "5")
@@ -106,7 +108,8 @@ class UpnpMediaClient(private val httpClient: CameraHttpClient) {
                     maxItems = maxItems,
                     visited = visited,
                     out = resultItems,
-                    onProgress = onProgress
+                    onProgress = onProgress,
+                    onBatchAvailable = onBatchAvailable
                 )
                 if (resultItems.isNotEmpty()) {
                     AppLogger.i("UPnP", "从 ObjectID=$rootId 成功读取 ${resultItems.size} 个媒体文件")
@@ -129,7 +132,8 @@ class UpnpMediaClient(private val httpClient: CameraHttpClient) {
         maxItems: Int,
         visited: MutableSet<String>,
         out: MutableList<MediaItem>,
-        onProgress: (Int) -> Unit
+        onProgress: (Int) -> Unit,
+        onBatchAvailable: (List<MediaItem>) -> Unit
     ) {
         if (depth > maxDepth || out.size >= maxItems || !visited.add(objectId)) return
 
@@ -137,7 +141,7 @@ class UpnpMediaClient(private val httpClient: CameraHttpClient) {
         var startIndex = 0
         while (out.size < maxItems) {
             val remain = maxItems - out.size
-            val requestCount = if (depth == 0) minOf(100, remain) else minOf(50, remain)
+            val requestCount = minOf(100, remain)
             val page = browseContainerPage(
                 device = device,
                 objectId = objectId,
@@ -148,6 +152,7 @@ class UpnpMediaClient(private val httpClient: CameraHttpClient) {
             if (page.items.isNotEmpty()) {
                 out.addAll(page.items)
                 onProgress(out.size)
+                onBatchAvailable(out.toList())
             }
             val pageEntryCount = page.items.size + page.containers.size
             val returned = page.numberReturned.coerceAtLeast(pageEntryCount)
@@ -171,7 +176,8 @@ class UpnpMediaClient(private val httpClient: CameraHttpClient) {
                 maxItems = maxItems,
                 visited = visited,
                 out = out,
-                onProgress = onProgress
+                onProgress = onProgress,
+                onBatchAvailable = onBatchAvailable
             )
         }
     }

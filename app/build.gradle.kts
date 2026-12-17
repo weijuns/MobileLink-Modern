@@ -14,8 +14,8 @@ android {
         applicationId = "com.samsungimaging.mobilelink.modern"
         minSdk = 26
         targetSdk = 36
-        versionCode = 210
-        versionName = "2.1.0"
+        versionCode = 231
+        versionName = "2.3.1"
 
         vectorDrawables {
             useSupportLibrary = true

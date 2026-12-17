@@ -206,6 +206,10 @@ fun MobileLinkApp(
                         AppTab.DASHBOARD -> DashboardScreen(
                             uiState = uiState,
                             onOpenGallery = { activeTab = AppTab.GALLERY },
+                            onScanCameraHotspots = { viewModel.scanNearbyCameraHotspots(autoConnectIfRemembered = false) },
+                            onConnectScannedCamera = { ap -> viewModel.connectScannedCameraHotspot(ap) },
+                            onConnectRememberedCamera = { cam -> viewModel.connectRememberedCamera(cam) },
+                            onForgetRememberedCamera = { ssid -> viewModel.forgetRememberedCamera(ssid) },
                             onConnectDirectHotspot = { ssid, pass, prefix ->
                                 viewModel.connectCameraHotspotDirectly(ssid, pass, prefix)
                             },

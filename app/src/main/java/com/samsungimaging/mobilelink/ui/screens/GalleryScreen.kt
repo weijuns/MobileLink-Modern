@@ -261,6 +261,7 @@ fun GalleryScreen(
                                 isSelected = isSelected,
                                 isOfflineLocal = isOfflineLocalMode,
                                 hasActiveSelection = uiState.selectedIds.isNotEmpty(),
+                                getInstantThumbnail = getInstantThumbnail,
                                 loadThumbnail = loadThumbnail,
                                 onClick = {
                                     if (!isOfflineLocalMode && uiState.selectedIds.isNotEmpty()) {
@@ -391,13 +392,17 @@ private fun MediaGridTile(
     isSelected: Boolean,
     isOfflineLocal: Boolean,
     hasActiveSelection: Boolean,
+    getInstantThumbnail: (MediaItem) -> Bitmap?,
     loadThumbnail: suspend (MediaItem) -> Bitmap?,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onToggleCheckbox: () -> Unit
 ) {
-    val thumb by produceState<Bitmap?>(initialValue = null, key1 = item.thumbUrl) {
-        value = loadThumbnail(item)
+    val instantBmp = remember(item.stableMediaKey, item.thumbUrl) { getInstantThumbnail(item) }
+    val thumb by produceState<Bitmap?>(initialValue = instantBmp, key1 = item.stableMediaKey, key2 = item.thumbUrl) {
+        if (value == null) {
+            value = loadThumbnail(item)
+        }
     }
     val scale by animateFloatAsState(if (isSelected) 0.93f else 1f, label = "tile_scale")
 

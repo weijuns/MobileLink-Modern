@@ -50,6 +50,7 @@ class SsdpClient(context: Context) {
         localIpv4: String?,
         gatewayIpv4: String?,
         userAgent: String? = null,
+        ssdpPorts: List<Int> = listOf(1900, 1901),
         timeoutMs: Long = 20_000L,
         onFound: suspend (SsdpDiscoveryResult) -> Boolean
     ) = withContext(Dispatchers.IO) {
@@ -62,6 +63,7 @@ class SsdpClient(context: Context) {
             }
         }
 
+        val targetPorts = ssdpPorts.distinct().ifEmpty { listOf(SSDP_PORT) }
         val seenLocations = HashSet<String>()
         val foundTarget = AtomicBoolean(false)
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -74,11 +76,11 @@ class SsdpClient(context: Context) {
 
         AppLogger.i(
             "SSDP",
-            "开始 SSDP 搜索 (接口=${networkInterface?.name ?: "default"}, 本机=${localAddr?.hostAddress ?: "?"}, 相机网关=${gatewayIpv4 ?: "?"})"
+            "开始 SSDP 搜索 (接口=${networkInterface?.name ?: "default"}, 本机=${localAddr?.hostAddress ?: "?"}, 相机网关=${gatewayIpv4 ?: "?"}, 端口=${targetPorts.joinToString(",")})"
         )
 
         var searchSocket: MulticastSocket? = null
-        var multicastSocket: MulticastSocket? = null
+        val multicastSockets = mutableListOf<Pair<Int, MulticastSocket>>()
 
         try {
             searchSocket = MulticastSocket(null).apply {
@@ -105,56 +107,57 @@ class SsdpClient(context: Context) {
                 soTimeout = 1000
             }
 
-            // Listen on 239.255.255.250:1900 for proactive ssdp:alive announcements from camera
-            multicastSocket = try {
-                MulticastSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(SSDP_PORT))
-                    wifiNetwork?.let { net ->
-                        try {
-                            net.bindSocket(this)
-                        } catch (_: Exception) {
+            // Listen on 239.255.255.250:<port> (1900 & 1901) for proactive ssdp:alive announcements
+            for (port in targetPorts) {
+                try {
+                    val mSock = MulticastSocket(null).apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(port))
+                        wifiNetwork?.let { net ->
+                            try {
+                                net.bindSocket(this)
+                            } catch (_: Exception) {
+                            }
                         }
+                        if (networkInterface != null) {
+                            joinGroup(InetSocketAddress(groupAddress, port), networkInterface)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            joinGroup(groupAddress)
+                        }
+                        soTimeout = 1000
                     }
-                    if (networkInterface != null) {
-                        joinGroup(InetSocketAddress(groupAddress, SSDP_PORT), networkInterface)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        joinGroup(groupAddress)
-                    }
-                    soTimeout = 1000
+                    multicastSockets.add(port to mSock)
+                } catch (e: Exception) {
+                    AppLogger.w("SSDP", "组播监听 $port 绑定跳过 (仅使用单播响应): ${e.message}")
                 }
-            } catch (e: Exception) {
-                AppLogger.w("SSDP", "组播监听 1900 绑定跳过 (仅使用单播响应): ${e.message}")
-                null
             }
 
-            val mSearchAll = buildMSearch("ssdp:all", userAgent)
-            val mSearchRoot = buildMSearch("upnp:rootdevice", userAgent)
+            val mSearchPacketsByPort = targetPorts.associateWith { port ->
+                buildMSearch("ssdp:all", port, userAgent) to buildMSearch("upnp:rootdevice", port, userAgent)
+            }
 
-            // Sender coroutine: bursts multicast + unicast gateway M-SEARCH every 1.2s
+            // Sender coroutine: bursts multicast + unicast gateway M-SEARCH across 1900 & 1901 every 1.2s
             val senderJob = launch {
                 var round = 0
                 while (isActive && !foundTarget.get() && System.currentTimeMillis() < deadline) {
                     round++
                     try {
-                        // 1. Standard SSDP multicast (ssdp:all + upnp:rootdevice)
-                        val pktAllMcast = DatagramPacket(mSearchAll, mSearchAll.size, groupAddress, SSDP_PORT)
-                        val pktRootMcast = DatagramPacket(mSearchRoot, mSearchRoot.size, groupAddress, SSDP_PORT)
-                        searchSocket.send(pktAllMcast)
-                        searchSocket.send(pktRootMcast)
-                        searchSocket.send(pktAllMcast)
+                        for ((port, pair) in mSearchPacketsByPort) {
+                            val (mSearchAll, mSearchRoot) = pair
+                            // 1. Standard SSDP multicast (ssdp:all + upnp:rootdevice)
+                            searchSocket.send(DatagramPacket(mSearchAll, mSearchAll.size, groupAddress, port))
+                            searchSocket.send(DatagramPacket(mSearchRoot, mSearchRoot.size, groupAddress, port))
 
-                        // 2. Direct unicast M-SEARCH to camera gateway (bypasses multicast drops!)
-                        if (gatewayAddress != null) {
-                            val pktAllUni = DatagramPacket(mSearchAll, mSearchAll.size, gatewayAddress, SSDP_PORT)
-                            val pktRootUni = DatagramPacket(mSearchRoot, mSearchRoot.size, gatewayAddress, SSDP_PORT)
-                            searchSocket.send(pktAllUni)
-                            searchSocket.send(pktRootUni)
+                            // 2. Direct unicast M-SEARCH to camera gateway (bypasses multicast drops!)
+                            if (gatewayAddress != null) {
+                                searchSocket.send(DatagramPacket(mSearchAll, mSearchAll.size, gatewayAddress, port))
+                                searchSocket.send(DatagramPacket(mSearchRoot, mSearchRoot.size, gatewayAddress, port))
+                            }
                         }
 
                         if (round == 1 || round % 3 == 0) {
-                            AppLogger.i("SSDP", "已发送第 $round 轮 M-SEARCH (组播 239.255.255.250 + 单播 ${gatewayIpv4 ?: "无"})")
+                            AppLogger.i("SSDP", "已发送第 $round 轮 M-SEARCH (端口=${targetPorts.joinToString(",")}, 组播 + 单播 ${gatewayIpv4 ?: "无"})")
                         }
                     } catch (e: Exception) {
                         AppLogger.w("SSDP", "发送 M-SEARCH 异常: ${e.message}")
@@ -163,8 +166,8 @@ class SsdpClient(context: Context) {
                 }
             }
 
-            // Multicast NOTIFY listener coroutine
-            val notifyJob = multicastSocket?.let { mSock ->
+            // Multicast NOTIFY listener coroutines (for both 1900 and 1901)
+            val notifyJobs = multicastSockets.map { (port, mSock) ->
                 launch {
                     val buf = ByteArray(RECV_BUFFER_SIZE)
                     while (isActive && !foundTarget.get() && System.currentTimeMillis() < deadline) {
@@ -173,7 +176,7 @@ class SsdpClient(context: Context) {
                             mSock.receive(dp)
                             val parsed = parseSsdpPacket(dp)
                             if (parsed != null && synchronized(seenLocations) { seenLocations.add(parsed.location) }) {
-                                AppLogger.i("SSDP", "收到组播通告: ${parsed.location} (ST=${parsed.st})")
+                                AppLogger.i("SSDP", "收到组播通告 (:$port): ${parsed.location} (ST=${parsed.st})")
                                 if (onFound(parsed)) {
                                     foundTarget.set(true)
                                 }
@@ -209,23 +212,23 @@ class SsdpClient(context: Context) {
             }
 
             senderJob.cancel()
-            notifyJob?.cancel()
+            notifyJobs.forEach { it.cancel() }
         } finally {
             try {
                 searchSocket?.close()
             } catch (_: Exception) {
             }
-            try {
-                if (multicastSocket != null) {
+            for ((port, mSock) in multicastSockets) {
+                try {
                     if (networkInterface != null) {
-                        multicastSocket.leaveGroup(InetSocketAddress(groupAddress, SSDP_PORT), networkInterface)
+                        mSock.leaveGroup(InetSocketAddress(groupAddress, port), networkInterface)
                     } else {
                         @Suppress("DEPRECATION")
-                        multicastSocket.leaveGroup(groupAddress)
+                        mSock.leaveGroup(groupAddress)
                     }
-                    multicastSocket.close()
+                    mSock.close()
+                } catch (_: Exception) {
                 }
-            } catch (_: Exception) {
             }
             try {
                 if (lock.isHeld) lock.release()
@@ -302,10 +305,10 @@ class SsdpClient(context: Context) {
         }
     }
 
-    private fun buildMSearch(st: String, userAgent: String? = null): ByteArray {
+    private fun buildMSearch(st: String, port: Int, userAgent: String? = null): ByteArray {
         return buildString {
             append("M-SEARCH * HTTP/1.1\r\n")
-            append("HOST: $SSDP_ADDRESS:$SSDP_PORT\r\n")
+            append("HOST: $SSDP_ADDRESS:$port\r\n")
             append("MAN: \"ssdp:discover\"\r\n")
             append("MX: 3\r\n")
             append("ST: $st\r\n")
@@ -355,7 +358,7 @@ class SsdpClient(context: Context) {
             for (iface in ifaces.asSequence()) {
                 if (!iface.isUp || iface.isLoopback) continue
                 val name = iface.name.lowercase()
-                if (name.startsWith("wlan") || name.startsWith("wifi") || name.startsWith("ap")) {
+                if (name.startsWith("wlan") || name.startsWith("wifi")) {
                     val addr = iface.inetAddresses.asSequence()
                         .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
                     if (addr != null) return addr

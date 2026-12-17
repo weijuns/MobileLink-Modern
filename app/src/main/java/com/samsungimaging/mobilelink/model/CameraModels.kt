@@ -93,16 +93,47 @@ data class MediaItem(
             val clean = title.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "IMG_$id" }
             return if (clean.contains('.')) clean else "$clean.$fileExtension"
         }
+
+    /**
+     * Session-independent cache key so cached thumbnails & previews survive across reconnects,
+     * subnet changes (192.168.16.1 vs 192.168.101.1), and UPnP object ID renumbering.
+     */
+    val stableMediaKey: String
+        get() = "cam_${safeFileName.lowercase(Locale.US)}_${sizeBytes}_${date.trim()}"
 }
 
 data class WifiStatus(
     val isWifiEnabled: Boolean = false,
     val isWifiConnected: Boolean = false,
     val ssid: String? = null,
+    val bssid: String? = null,
     val ipAddress: String? = null,
     val gatewayIp: String? = null,
     val isProcessBound: Boolean = false,
     val isCameraSsidLikely: Boolean = false
+)
+
+data class ScannedCameraAp(
+    val ssid: String,
+    val bssid: String,
+    val rssi: Int,
+    val isOpen: Boolean,
+    val isRemembered: Boolean = false
+) {
+    val signalLevel: Int
+        get() = when {
+            rssi >= -55 -> 4
+            rssi >= -67 -> 3
+            rssi >= -78 -> 2
+            else -> 1
+        }
+}
+
+data class RememberedCameraAp(
+    val ssid: String,
+    val bssid: String,
+    val passphrase: String? = null,
+    val lastConnectedMs: Long = System.currentTimeMillis()
 )
 
 data class DownloadProgress(

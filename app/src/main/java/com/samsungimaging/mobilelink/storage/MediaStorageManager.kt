@@ -27,10 +27,12 @@ import java.io.OutputStream
  */
 class MediaStorageManager(context: Context) {
     private val appContext = context.applicationContext
-    private val thumbCacheDir = File(appContext.cacheDir, "thumbnails").apply { mkdirs() }
+    // Store persistent camera thumbnails under filesDir (instead of cacheDir) so OEM cleaners
+    // like ColorOS Phone Manager don't wipe cached camera thumbnails between sessions.
+    private val thumbCacheDir = File(appContext.filesDir, "thumb_cache").apply { mkdirs() }
 
     private val memoryCache: LruCache<String, Bitmap> = object : LruCache<String, Bitmap>(
-        ((Runtime.getRuntime().maxMemory() / 1024L) / 8L).toInt().coerceIn(8 * 1024, 48 * 1024)
+        ((Runtime.getRuntime().maxMemory() / 1024L) / 6L).toInt().coerceIn(16 * 1024, 64 * 1024)
     ) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
@@ -44,11 +46,19 @@ class MediaStorageManager(context: Context) {
         }
     }
 
-    fun getCachedThumbnail(cacheKey: String): Bitmap? {
+    fun getMemoryCachedThumbnail(cacheKey: String): Bitmap? {
+        return memoryCache.get(cacheKey)
+    }
+
+    fun getMemoryCachedPreview(cacheKey: String): Bitmap? {
+        return memoryCache.get("preview:$cacheKey")
+    }
+
+    fun getCachedThumbnail(cacheKey: String, resolutionHint: String = ""): Bitmap? {
         memoryCache.get(cacheKey)?.let { return it }
-        val diskFile = File(thumbCacheDir, "${cacheKey.hashCode()}.jpg")
+        val diskFile = File(thumbCacheDir, "th2_${cacheKey.hashCode()}.jpg")
         if (diskFile.exists() && diskFile.length() > 0) {
-            val decoded = decodeSampledBitmap(diskFile.readBytes(), maxEdge = 360)
+            val decoded = decodeSampledBitmap(diskFile.readBytes(), maxEdge = 360, resolutionHint = resolutionHint)
             if (decoded != null) {
                 memoryCache.put(cacheKey, decoded)
                 return decoded
@@ -57,12 +67,12 @@ class MediaStorageManager(context: Context) {
         return null
     }
 
-    fun getCachedPreview(cacheKey: String): Bitmap? {
+    fun getCachedPreview(cacheKey: String, resolutionHint: String = ""): Bitmap? {
         val previewKey = "preview:$cacheKey"
         memoryCache.get(previewKey)?.let { return it }
-        val diskFile = File(thumbCacheDir, "pv_${cacheKey.hashCode()}.jpg")
+        val diskFile = File(thumbCacheDir, "pv2_${cacheKey.hashCode()}.jpg")
         if (diskFile.exists() && diskFile.length() > 0) {
-            val decoded = decodeSampledBitmap(diskFile.readBytes(), maxEdge = 1600)
+            val decoded = decodeSampledBitmap(diskFile.readBytes(), maxEdge = 1600, resolutionHint = resolutionHint)
             if (decoded != null) {
                 memoryCache.put(previewKey, decoded)
                 return decoded
@@ -71,12 +81,12 @@ class MediaStorageManager(context: Context) {
         return null
     }
 
-    fun putCachedPreview(cacheKey: String, rawBytes: ByteArray): Bitmap? {
+    fun putCachedPreview(cacheKey: String, rawBytes: ByteArray, resolutionHint: String = ""): Bitmap? {
         val previewKey = "preview:$cacheKey"
-        val decoded = decodeSampledBitmap(rawBytes, maxEdge = 1600) ?: return null
+        val decoded = decodeSampledBitmap(rawBytes, maxEdge = 1600, resolutionHint = resolutionHint) ?: return null
         memoryCache.put(previewKey, decoded)
         try {
-            val diskFile = File(thumbCacheDir, "pv_${cacheKey.hashCode()}.jpg")
+            val diskFile = File(thumbCacheDir, "pv2_${cacheKey.hashCode()}.jpg")
             FileOutputStream(diskFile).use { it.write(rawBytes) }
         } catch (_: Exception) {
         }
@@ -247,6 +257,18 @@ class MediaStorageManager(context: Context) {
     }
 
     /**
+     * Fast local thumbnail lookup for an already-downloaded camera item (zero camera Wi-Fi traffic).
+     */
+    fun loadLocalThumbnailForSavedItem(item: MediaItem): Bitmap? {
+        val uri = savedUriMap[item.safeFileName.lowercase()] ?: savedUriMap[item.title.lowercase()] ?: return null
+        val bmp = loadLocalMediaThumbnail(uri.toString(), item.isVideo)
+        if (bmp != null) {
+            memoryCache.put(item.stableMediaKey, bmp)
+        }
+        return bmp
+    }
+
+    /**
      * Loads the local saved original photo directly from phone storage / MediaStore
      * (zero camera Wi-Fi traffic, razor-sharp up to 2400px for smooth 5x pinch zoom).
      */
@@ -384,11 +406,11 @@ class MediaStorageManager(context: Context) {
         return found
     }
 
-    fun putCachedThumbnail(cacheKey: String, rawBytes: ByteArray): Bitmap? {
-        val decoded = decodeSampledBitmap(rawBytes, maxEdge = 360) ?: return null
+    fun putCachedThumbnail(cacheKey: String, rawBytes: ByteArray, resolutionHint: String = ""): Bitmap? {
+        val decoded = decodeSampledBitmap(rawBytes, maxEdge = 360, resolutionHint = resolutionHint) ?: return null
         memoryCache.put(cacheKey, decoded)
         try {
-            val diskFile = File(thumbCacheDir, "${cacheKey.hashCode()}.jpg")
+            val diskFile = File(thumbCacheDir, "th2_${cacheKey.hashCode()}.jpg")
             FileOutputStream(diskFile).use { it.write(rawBytes) }
         } catch (_: Exception) {
         }
@@ -541,7 +563,11 @@ class MediaStorageManager(context: Context) {
         return guessed ?: if (item.isVideo) "video/mp4" else "image/jpeg"
     }
 
-    private fun decodeSampledBitmap(bytes: ByteArray, maxEdge: Int): Bitmap? {
+    private fun decodeSampledBitmap(
+        bytes: ByteArray,
+        maxEdge: Int,
+        resolutionHint: String = ""
+    ): Bitmap? {
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -554,9 +580,75 @@ class MediaStorageManager(context: Context) {
                 this.inSampleSize = inSampleSize
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+            applyExifOrientation(raw, bytes, resolutionHint)
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * Rotates portrait/sideways camera JPEGs upright using embedded EXIF Orientation
+     * (e.g., Samsung NX1000 sets Orientation=6 -> +90° clockwise on portrait shots),
+     * with a smart fallback to UPnP resolution metadata when a camera thumbnail strips EXIF.
+     */
+    private fun applyExifOrientation(
+        bitmap: Bitmap,
+        bytes: ByteArray,
+        resolutionHint: String
+    ): Bitmap {
+        val orientation = try {
+            android.media.ExifInterface(java.io.ByteArrayInputStream(bytes)).getAttributeInt(
+                android.media.ExifInterface.TAG_ORIENTATION,
+                android.media.ExifInterface.ORIENTATION_UNDEFINED
+            )
+        } catch (_: Exception) {
+            android.media.ExifInterface.ORIENTATION_UNDEFINED
+        }
+
+        val matrix = android.graphics.Matrix()
+        var needsTransform = true
+        when (orientation) {
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            android.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            android.media.ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> {
+                // Fallback: if thumbnail stripped EXIF Orientation, check UPnP resolution (e.g. 3648x5472)
+                if (isPortraitResolution(resolutionHint) && bitmap.width > bitmap.height) {
+                    matrix.postRotate(90f)
+                } else {
+                    needsTransform = false
+                }
+            }
+        }
+
+        if (!needsTransform) return bitmap
+        return try {
+            val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+            if (rotated != bitmap) {
+                bitmap.recycle()
+            }
+            rotated
+        } catch (_: Exception) {
+            bitmap
+        }
+    }
+
+    private fun isPortraitResolution(resolution: String): Boolean {
+        val parts = resolution.lowercase().split('x')
+        if (parts.size != 2) return false
+        val w = parts[0].trim().toIntOrNull() ?: return false
+        val h = parts[1].trim().toIntOrNull() ?: return false
+        return w in 1 until h
     }
 }

@@ -114,54 +114,80 @@ class SmartCameraModeClient(
     }
 
     /**
-     * Knocks `HEAD http://<cameraIp>:7788/mode/control` with `NTS: alive` (or `byebye`).
-     * Uses a short 2.5s connect timeout (so old 2012 firmware without port 7788 skips fast)
-     * and a 45s read timeout when `nts == "alive"` (so the user has time to press "Allow"
-     * on the camera's LCD confirmation popup).
+     * Knocks `HEAD /mode/control HTTP/1.1` on port 7788 matching the exact wire format of
+     * Samsung SMART CAMERA App (`ModeClient.java`), with optional retries for `192.168.107.1`.
      */
     suspend fun sendModeControl(
         cameraIp: String,
         localIpv4: String,
         clientMacWithColons: String,
         nts: String = "alive",
-        callbackPort: Int = activeCallbackPort
+        callbackPort: Int = activeCallbackPort,
+        maxAttempts: Int = 1
     ): ModeControlReply? = withContext(Dispatchers.IO) {
-        val macNoColons = clientMacWithColons.replace(":", "").replace("-", "").uppercase()
+        val attempts = maxAttempts.coerceIn(1, 10)
+        for (attempt in 1..attempts) {
+            val reply = executeModeRequest(
+                method = "HEAD",
+                cameraIp = cameraIp,
+                localIpv4 = localIpv4,
+                clientMacWithColons = clientMacWithColons,
+                nts = nts,
+                callbackPort = callbackPort
+            )
+            if (reply != null) return@withContext reply
+            if (attempt < attempts) {
+                kotlinx.coroutines.delay(500L)
+            }
+        }
+        null
+    }
+
+    private fun executeModeRequest(
+        method: String,
+        cameraIp: String,
+        localIpv4: String,
+        clientMacWithColons: String,
+        nts: String,
+        callbackPort: Int
+    ): ModeControlReply? {
+        val macUpper = clientMacWithColons.uppercase()
         val connectTimeoutMs = 2_500
         val readTimeoutMs = if (nts == "alive") 45_000 else 3_000
 
         val net = networkProvider()
         val socket = net?.socketFactory?.createSocket() ?: Socket()
-        try {
+        return try {
             socket.use { sock ->
                 sock.soTimeout = readTimeoutMs
                 sock.tcpNoDelay = true
                 sock.connect(InetSocketAddress(cameraIp, MODE_PORT), connectTimeoutMs)
 
                 val request = buildString {
-                    append("HEAD /mode/control HTTP/1.0\r\n")
-                    append("HOST: http://$cameraIp:$MODE_PORT\r\n")
-                    append("User-Agent: SEC_MODE_$macNoColons\r\n")
-                    append("Access-Method: manual\r\n")
-                    append("NTS: $nts\r\n")
+                    append("$method /mode/control HTTP/1.1\r\n")
+                    append("User-Agent: SEC_MODE_$macUpper\r\n")
+                    append("Connection: Close\r\n")
+                    append("NTS : $nts\r\n")
                     append("Content-Length: 0\r\n")
-                    append("HOST-Mac: ${clientMacWithColons.lowercase()}\r\n")
-                    append("HOST-Address: $localIpv4\r\n")
-                    append("HOST-port: $callbackPort\r\n")
-                    append("HOST-PNumber: none\r\n")
+                    append("HOST-Mac : ${clientMacWithColons.lowercase()}\r\n")
+                    append("HOST-Address : $localIpv4\r\n")
+                    append("HOST-port : $MODE_PORT\r\n")
+                    append("HOST-PNumber : none\r\n")
+                    append("Access-Method : manual\r\n")
                     if (nts == "alive") {
                         append("CALLBACK: <http://$localIpv4:$callbackPort/eventCallback>\r\n")
                     }
                     append("\r\n")
                 }
 
-                AppLogger.i("Mode7788", "发送 /mode/control (NTS=$nts) -> $cameraIp:$MODE_PORT (UA=SEC_MODE_$macNoColons)")
+                AppLogger.i("Mode7788", "发送 $method /mode/control (NTS=$nts) -> $cameraIp:$MODE_PORT (UA=SEC_MODE_$macUpper, Local=$localIpv4:$callbackPort)")
                 sock.getOutputStream().apply {
                     write(request.toByteArray(Charsets.US_ASCII))
                     flush()
                 }
 
-                val headerText = readHeaderBlock(sock.getInputStream())
+                val inp = sock.getInputStream()
+                val headerText = readHeaderBlock(inp)
                 val statusLine = headerText.lineSequence().firstOrNull() ?: ""
                 val statusCode = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
                 val headers = parseHeaders(headerText)
@@ -176,16 +202,35 @@ class SmartCameraModeClient(
                     mVersion = headers["mversion"]?.trim()?.takeIf { it.isNotBlank() },
                     rawHeaders = headers
                 )
-                AppLogger.i(
-                    "Mode7788",
-                    "响应 HTTP ${reply.statusCode} | Server=${reply.server} | Mode=${reply.operationMode} | DefaultUrl=${reply.defaultUrl ?: "-"} | MVERSION=${reply.mVersion ?: "-"}"
-                )
+                AppLogger.i("Mode7788", "响应 [$statusLine] | headers=$headers")
                 reply
             }
         } catch (e: Exception) {
-            AppLogger.i("Mode7788", "相机未开启 7788 模式控制端口 (按经典 MobileLink 协议继续): ${e.message}")
+            AppLogger.i("Mode7788", "7788 端口连接失败 ($cameraIp:$MODE_PORT): ${e.javaClass.simpleName}: ${e.message}")
             null
         }
+    }
+
+    /**
+     * Quick diagnostic TCP port scan on the camera gateway (runs only if discovery fails)
+     * so we immediately know which daemons are listening on upgraded firmware.
+     */
+    suspend fun scanOpenPorts(cameraIp: String): List<Int> = withContext(Dispatchers.IO) {
+        val candidatePorts = listOf(80, 554, 801, 802, 803, 5000, 6000, 7676, 7678, 7679, 7788, 7789, 8080, 8100, 8101, 8102, 8103, 9000, 49152, 52235)
+        val open = mutableListOf<Int>()
+        val net = networkProvider()
+        for (port in candidatePorts) {
+            try {
+                val sock = net?.socketFactory?.createSocket() ?: Socket()
+                sock.use { s ->
+                    s.connect(InetSocketAddress(cameraIp, port), 350)
+                    open.add(port)
+                }
+            } catch (_: Exception) {
+            }
+        }
+        AppLogger.i("Diag", "相机 $cameraIp 开放 TCP 端口扫描结果: ${if (open.isEmpty()) "无" else open.joinToString(", ")}")
+        open
     }
 
     private fun handleCallbackConnection(

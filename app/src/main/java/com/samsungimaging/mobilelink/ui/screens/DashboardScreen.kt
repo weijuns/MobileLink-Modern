@@ -21,9 +21,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DevicesOther
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.SettingsEthernet
@@ -32,11 +34,13 @@ import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiFind
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -45,6 +49,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -61,7 +66,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.samsungimaging.mobilelink.model.ConnectionPhase
+import com.samsungimaging.mobilelink.model.RememberedCameraAp
 import com.samsungimaging.mobilelink.model.SamsungCameraCatalog
+import com.samsungimaging.mobilelink.model.ScannedCameraAp
 import com.samsungimaging.mobilelink.model.formatBytes
 import com.samsungimaging.mobilelink.model.formatSpeed
 import com.samsungimaging.mobilelink.ui.components.BentoMetricCard
@@ -77,6 +84,10 @@ import java.util.Locale
 fun DashboardScreen(
     uiState: MobileLinkUiState,
     onOpenGallery: () -> Unit,
+    onScanCameraHotspots: () -> Unit,
+    onConnectScannedCamera: (ScannedCameraAp) -> Unit,
+    onConnectRememberedCamera: (RememberedCameraAp) -> Unit,
+    onForgetRememberedCamera: (String) -> Unit,
     onConnectDirectHotspot: (ssid: String, passphrase: String?, isPrefix: Boolean) -> Unit,
     onStartDemoMode: () -> Unit,
     onRefreshEnvironment: () -> Unit,
@@ -120,6 +131,23 @@ fun DashboardScreen(
                 elapsedSeconds = elapsedSeconds,
                 onOpenGallery = onOpenGallery
             )
+        }
+
+        // 1.5 Nearby / Remembered Samsung Camera Wi-Fi Auto-Discovery Card (zero system-WiFi jumping!)
+        if (uiState.connectedCamera == null &&
+            (uiState.scannedCameraHotspots.isNotEmpty() || uiState.rememberedCameras.isNotEmpty() || uiState.isScanningCameraWifi)
+        ) {
+            item {
+                NearbyCameraHotspotsCard(
+                    isScanning = uiState.isScanningCameraWifi,
+                    scanned = uiState.scannedCameraHotspots,
+                    remembered = uiState.rememberedCameras,
+                    onRescan = onScanCameraHotspots,
+                    onConnectScanned = onConnectScannedCamera,
+                    onConnectRemembered = onConnectRememberedCamera,
+                    onForgetRemembered = onForgetRememberedCamera
+                )
+            }
         }
 
         // 2. 2x2 Bento Metric Grid
@@ -271,9 +299,12 @@ fun DashboardScreen(
             FlCard(modifier = Modifier.fillMaxWidth()) {
                 ActionListItem(
                     icon = Icons.Rounded.WifiFind,
-                    title = "相机热点直连（推荐）",
-                    subtitle = "调用 Android 系统热点面板直连三星相机并自动绑定路由",
-                    onClick = { showHotspotSheet = true }
+                    title = "扫描并直连相机热点（推荐）",
+                    subtitle = "仅扫描三星相机前缀 Wi-Fi，首次确认后自动记住、下次免选直连",
+                    onClick = {
+                        showHotspotSheet = true
+                        onScanCameraHotspots()
+                    }
                 )
                 HorizontalDivider(
                     modifier = Modifier.padding(vertical = 10.dp),
@@ -281,8 +312,8 @@ fun DashboardScreen(
                 )
                 ActionListItem(
                     icon = Icons.Rounded.Router,
-                    title = "打开系统 Wi-Fi 设置",
-                    subtitle = "手动连上相机热点（如 WB150 / NX210 / EX2）后返回点右下角搜索",
+                    title = "打开系统 Wi-Fi 面板（备用）",
+                    subtitle = "仅在手机 Wi-Fi 开关未打开时使用",
                     onClick = openWifiSettings
                 )
                 if (uiState.connectedCamera == null) {
@@ -316,6 +347,7 @@ fun DashboardScreen(
 
     if (showHotspotSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var showManualPrefix by remember { mutableStateOf(false) }
         var ssidText by remember { mutableStateOf("AP_SSC_") }
         var passwordText by remember { mutableStateOf("") }
         var usePrefix by remember { mutableStateOf(true) }
@@ -332,107 +364,369 @@ fun DashboardScreen(
                     .padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "附近三星相机热点",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    FilledTonalButton(
+                        onClick = onScanCameraHotspots,
+                        enabled = !uiState.isScanningCameraWifi,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        if (uiState.isScanningCameraWifi) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("扫描中", style = MaterialTheme.typography.labelMedium)
+                        } else {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("重新扫描", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+
                 Text(
-                    text = "直连三星相机热点",
-                    style = MaterialTheme.typography.titleLarge
-                )
-                Text(
-                    text = "新版固件（Samsung SMART CAMERA App）热点通常以 AP_SSC_ 开头，老固件以 NX / WB 等型号开头。选择前缀即可唤起系统直连弹窗。",
+                    text = "已自动过滤仅显示三星相机 Wi-Fi（AP_SSC_ / NX / WB / ST / EX2 等）。点击确认连接后会自动记住该相机，下次打开免提示直连。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    val quickPrefixes = listOf("AP_SSC_", "NX", "WB", "DV", "EX2", "ST200", "MV900", "QF30")
-                    quickPrefixes.forEach { prefix ->
-                        FilterChip(
-                            selected = ssidText == prefix && usePrefix,
-                            onClick = {
-                                ssidText = prefix
-                                usePrefix = true
-                            },
-                            label = { Text(prefix) }
+                if (uiState.needsLocationPermissionForScan) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "提示：应用内扫描周围 Wi-Fi 需要授予「精准位置」权限。未授权时也可点击下方「系统前缀匹配直连」直接连接。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(12.dp)
                         )
                     }
                 }
 
-                OutlinedTextField(
-                    value = ssidText,
-                    onValueChange = { ssidText = it },
-                    label = { Text(if (usePrefix) "相机热点前缀 (SSID Prefix)" else "完整热点名称 (SSID)") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                OutlinedTextField(
-                    value = passwordText,
-                    onValueChange = { passwordText = it },
-                    label = { Text("WPA2 密码（开放热点请留空）") },
-                    placeholder = { Text("部分老机型默认密码为 qwertyui") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    trailingIcon = {
-                        if (passwordText.isEmpty()) {
-                            FilledTonalButton(
-                                onClick = { passwordText = "qwertyui" },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier.padding(end = 6.dp)
-                            ) {
-                                Text("填默认", style = MaterialTheme.typography.labelSmall)
-                            }
+                if (uiState.scannedCameraHotspots.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        uiState.scannedCameraHotspots.forEach { ap ->
+                            CameraApRow(
+                                ssid = ap.ssid,
+                                subtitle = buildString {
+                                    append("信号 ${ap.rssi} dBm")
+                                    append(if (ap.isOpen) " · 开放热点" else " · 需密码")
+                                    if (ap.isRemembered) append(" · 已记住")
+                                },
+                                buttonLabel = if (ap.isRemembered) "直接连接" else "确认连接",
+                                onConnect = {
+                                    showHotspotSheet = false
+                                    onConnectScannedCamera(ap)
+                                }
+                            )
                         }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                )
+                    }
+                } else if (!uiState.isScanningCameraWifi) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "暂未扫描到广播中的三星相机",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = "请确认相机已开启 MobileLink / AutoShare，稍等 2 秒后点右上角「重新扫描」，或使用下方系统前缀直连。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                if (uiState.rememberedCameras.isNotEmpty()) {
+                    val scannedLower = uiState.scannedCameraHotspots.map { it.ssid.lowercase() }.toSet()
+                    val offlineRemembered = uiState.rememberedCameras.filterNot { it.ssid.lowercase() in scannedLower }
+                    if (offlineRemembered.isNotEmpty()) {
+                        Text(
+                            text = "已记住的相机（下次免确认直连）",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        offlineRemembered.forEach { cam ->
+                            CameraApRow(
+                                ssid = cam.ssid,
+                                subtitle = "已记住设备${if (cam.bssid.isNotBlank()) " · ${cam.bssid}" else ""}",
+                                buttonLabel = "直连",
+                                onConnect = {
+                                    showHotspotSheet = false
+                                    onConnectRememberedCamera(cam)
+                                },
+                                onForget = { onForgetRememberedCamera(cam.ssid) }
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("按前缀模糊匹配", style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            "开启后可自动匹配该前缀开头的任意相机热点",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    TextButton(onClick = { showManualPrefix = !showManualPrefix }) {
+                        Text(if (showManualPrefix) "收起手动前缀匹配" else "高级：按前缀或密码手动匹配")
                     }
-                    Switch(checked = usePrefix, onCheckedChange = { usePrefix = it })
+                    if (!showManualPrefix) {
+                        FilledTonalButton(
+                            onClick = {
+                                showHotspotSheet = false
+                                onConnectDirectHotspot("AP_SSC_", null, true)
+                            },
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text("匹配 AP_SSC_*")
+                        }
+                    }
                 }
 
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { showHotspotSheet = false },
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.weight(1f)
+                if (showManualPrefix) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Text("取消")
-                    }
-                    Button(
-                        onClick = {
-                            showHotspotSheet = false
-                            onConnectDirectHotspot(
-                                ssidText,
-                                passwordText.ifBlank { null },
-                                usePrefix
+                        val quickPrefixes = listOf("AP_SSC_", "NX", "WB", "DV", "EX2", "ST200", "MV900", "QF30")
+                        quickPrefixes.forEach { prefix ->
+                            FilterChip(
+                                selected = ssidText == prefix && usePrefix,
+                                onClick = {
+                                    ssidText = prefix
+                                    usePrefix = true
+                                },
+                                label = { Text(prefix) }
                             )
-                        },
-                        enabled = ssidText.isNotBlank(),
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = ssidText,
+                        onValueChange = { ssidText = it },
+                        label = { Text(if (usePrefix) "相机热点前缀 (SSID Prefix)" else "完整热点名称 (SSID)") },
+                        singleLine = true,
                         shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.weight(1.4f)
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = passwordText,
+                        onValueChange = { passwordText = it },
+                        label = { Text("WPA2 密码（开放热点请留空）") },
+                        placeholder = { Text("部分老机型默认密码为 qwertyui") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        trailingIcon = {
+                            if (passwordText.isEmpty()) {
+                                FilledTonalButton(
+                                    onClick = { passwordText = "qwertyui" },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.padding(end = 6.dp)
+                                ) {
+                                    Text("填默认", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("连接并搜索相机")
+                        Text("按前缀模糊匹配", style = MaterialTheme.typography.bodyMedium)
+                        Switch(checked = usePrefix, onCheckedChange = { usePrefix = it })
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { showHotspotSheet = false },
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("取消")
+                        }
+                        Button(
+                            onClick = {
+                                showHotspotSheet = false
+                                onConnectDirectHotspot(
+                                    ssidText,
+                                    passwordText.ifBlank { null },
+                                    usePrefix
+                                )
+                            },
+                            enabled = ssidText.isNotBlank(),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.weight(1.4f)
+                        ) {
+                            Text("连接并搜索相机")
+                        }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NearbyCameraHotspotsCard(
+    isScanning: Boolean,
+    scanned: List<ScannedCameraAp>,
+    remembered: List<RememberedCameraAp>,
+    onRescan: () -> Unit,
+    onConnectScanned: (ScannedCameraAp) -> Unit,
+    onConnectRemembered: (RememberedCameraAp) -> Unit,
+    onForgetRemembered: (String) -> Unit
+) {
+    FlCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WifiFind,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = if (scanned.isNotEmpty()) "发现附近三星相机" else "已记住的相机",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            TextButton(onClick = onRescan, enabled = !isScanning) {
+                if (isScanning) {
+                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("扫描中...")
+                } else {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("扫描")
+                }
+            }
+        }
+
+        if (scanned.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                scanned.forEach { ap ->
+                    CameraApRow(
+                        ssid = ap.ssid,
+                        subtitle = "信号 ${ap.rssi} dBm · ${if (ap.isRemembered) "已记住 · 自动免确认" else "点击确认连接并记住"}",
+                        buttonLabel = if (ap.isRemembered) "直连" else "确认连接",
+                        onConnect = { onConnectScanned(ap) }
+                    )
+                }
+            }
+        } else if (remembered.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                remembered.take(2).forEach { cam ->
+                    CameraApRow(
+                        ssid = cam.ssid,
+                        subtitle = "开启相机 Wi-Fi 后点此直接连接，无需进系统设置",
+                        buttonLabel = "直接连接",
+                        onConnect = { onConnectRemembered(cam) },
+                        onForget = { onForgetRemembered(cam.ssid) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CameraApRow(
+    ssid: String,
+    subtitle: String,
+    buttonLabel: String,
+    onConnect: () -> Unit,
+    onForget: (() -> Unit)? = null
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Wifi,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = ssid,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (onForget != null) {
+                IconButton(onClick = onForget, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "忘记相机",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            Button(
+                onClick = onConnect,
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+            ) {
+                Text(buttonLabel, style = MaterialTheme.typography.labelMedium)
             }
         }
     }

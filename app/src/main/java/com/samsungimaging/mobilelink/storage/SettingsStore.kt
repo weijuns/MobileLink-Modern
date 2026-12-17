@@ -5,7 +5,10 @@ import android.os.Build
 import com.samsungimaging.mobilelink.model.AccentPalette
 import com.samsungimaging.mobilelink.model.AppSettings
 import com.samsungimaging.mobilelink.model.DownloadQuality
+import com.samsungimaging.mobilelink.model.RememberedCameraAp
 import com.samsungimaging.mobilelink.model.ThemeMode
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.UUID
 
 class SettingsStore(context: Context) {
@@ -13,6 +16,75 @@ class SettingsStore(context: Context) {
         "mobilelink_modern_prefs",
         Context.MODE_PRIVATE
     )
+
+    fun loadRememberedCameras(): List<RememberedCameraAp> {
+        val raw = prefs.getString("remembered_camera_aps", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val ssid = obj.optString("ssid", "").trim()
+                    if (ssid.isBlank()) continue
+                    add(
+                        RememberedCameraAp(
+                            ssid = ssid,
+                            bssid = obj.optString("bssid", "").trim(),
+                            passphrase = obj.optString("passphrase", "").takeIf { it.isNotBlank() },
+                            lastConnectedMs = obj.optLong("lastConnectedMs", 0L)
+                        )
+                    )
+                }
+            }.sortedByDescending { it.lastConnectedMs }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun rememberCamera(ssid: String, bssid: String?, passphrase: String? = null): List<RememberedCameraAp> {
+        val cleanSsid = ssid.trim().trim('"')
+        if (cleanSsid.isBlank() || cleanSsid.equals("<unknown ssid>", ignoreCase = true)) {
+            return loadRememberedCameras()
+        }
+        val cleanBssid = bssid?.trim()?.lowercase()?.takeIf {
+            it.isNotBlank() && it != "02:00:00:00:00:00"
+        } ?: ""
+        val existing = loadRememberedCameras().toMutableList()
+        val prev = existing.firstOrNull { it.ssid.equals(cleanSsid, ignoreCase = true) }
+        existing.removeAll { it.ssid.equals(cleanSsid, ignoreCase = true) }
+        existing.add(
+            0,
+            RememberedCameraAp(
+                ssid = cleanSsid,
+                bssid = cleanBssid.ifBlank { prev?.bssid.orEmpty() },
+                passphrase = passphrase ?: prev?.passphrase,
+                lastConnectedMs = System.currentTimeMillis()
+            )
+        )
+        saveRememberedCameras(existing.take(10))
+        return loadRememberedCameras()
+    }
+
+    fun forgetRememberedCamera(ssid: String): List<RememberedCameraAp> {
+        val next = loadRememberedCameras().filterNot { it.ssid.equals(ssid, ignoreCase = true) }
+        saveRememberedCameras(next)
+        return next
+    }
+
+    private fun saveRememberedCameras(list: List<RememberedCameraAp>) {
+        val arr = JSONArray()
+        for (cam in list) {
+            arr.put(
+                JSONObject().apply {
+                    put("ssid", cam.ssid)
+                    put("bssid", cam.bssid)
+                    put("passphrase", cam.passphrase ?: "")
+                    put("lastConnectedMs", cam.lastConnectedMs)
+                }
+            )
+        }
+        prefs.edit().putString("remembered_camera_aps", arr.toString()).apply()
+    }
 
     fun getOrCreateClientMac(): String {
         val saved = prefs.getString("stable_client_mac", null)
@@ -27,6 +99,15 @@ class SettingsStore(context: Context) {
         val mac = bytes.joinToString(":") { "%02x".format(it) }
         prefs.edit().putString("stable_client_mac", mac).apply()
         return mac
+    }
+
+    fun loadLastCameraLocationUrl(gatewayIp: String): String? {
+        return prefs.getString("last_location_url_$gatewayIp", null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun saveLastCameraLocationUrl(gatewayIp: String, locationUrl: String) {
+        if (gatewayIp.isBlank() || locationUrl.isBlank()) return
+        prefs.edit().putString("last_location_url_$gatewayIp", locationUrl).apply()
     }
 
     fun loadDownloadedKeys(): Set<String> {
